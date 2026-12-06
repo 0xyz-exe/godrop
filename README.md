@@ -4,6 +4,14 @@
 
 GoDrop is an in-progress self-hosted file server. The current slice provides SQLite-backed one-time administrator initialization, Argon2id password hashing, hashed server-side sessions, CSRF protection, login throttling, password changes with session revocation, administrator-created accounts, owner-scoped streaming uploads, per-user quota reservations, startup recovery, file listing, and authenticated Range downloads. Sharing, complete file management, and UI remain unimplemented. Do not deploy this as a finished file server.
 
+## Project preview
+
+**Rendered terminal transcript from a live local API demo** (synthetic account and file content; not a graphical UI screenshot).
+
+![GoDrop local API demo — rendered terminal transcript](docs/screenshots/godrop-api-demo.png)
+
+GoDrop currently has no graphical UI. This preview shows real health, setup, upload, list, and download responses from a disposable loopback instance; the terminal-style image is explicitly rendered from those observed results.
+
 ## Current status
 
 - Go module: `github.com/0xyz-exe/godrop`
