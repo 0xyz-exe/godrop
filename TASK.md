@@ -17,10 +17,18 @@
 - [x] Real subprocess termination/reopen/recovery at upload staged, published-before-metadata, and committed-metadata checkpoints; successful prior objects preserved.
 - [x] Exercise upload filesystem/database fault injection: staged-object sync, object publication, metadata insert, and simulated lost commit acknowledgement; verify committed/uncommitted state and cleanup.
 - [x] Review multi-process recovery coordination and reservation expiry: second-process startup recovery preserves an aged-but-heartbeating active upload; cancellation and lease-loss abort tests pass.
-- [ ] Expand fault injection to metadata transaction begin/commit errors and genuine SQLite ambiguous-commit recovery against a file-backed database.
+- [ ] Expand fault injection to metadata transaction begin/commit errors and real SQLite I/O/connection failure ambiguity. File-backed driver-wrapper tests cover both definite pre-commit failure (metadata absent after reopen, recovery removes orphan blob) and commit success with lost acknowledgement (metadata/blob survive reopen). These simulate transaction outcomes, not underlying SQLite I/O failure.
 - [ ] Add quota management endpoint/admin UI; `Store.SetQuota` is an internal API only.
 - [ ] Add folders, file rename/move/delete, shares, safe preview.
 - [x] Use Go `os.Root` for rooted upload publication, recovery cleanup, and downloads; test symlink escape, repeated symlink substitution, and Windows junction rejection locally.
+- [x] Bound HTTP request read/write lifetime (5 minutes) while retaining streaming upload/download support; no absolute body-size reduction.
+- [x] Bound failed-login audit rows to 10,000 and 30 days; failed-login events remain best-effort.
+- [x] Stop evicting active per-IP login throttles at map capacity; expired entries are pruned and capacity overflow triggers a one-minute global fail-closed throttle.
+- [ ] SQLite DB/WAL/SHM restrictive permissions: modernc SQLite uses filesystem-created files; POSIX mode and Windows ACL behavior not verified in this environment. Ensure private deployment directory ACLs/modes before production use.
+- [ ] Slow-client HTTP read/write deadline regression tests; deadline values are configured but protocol-level slow-client behavior remains unverified.
+- [ ] Independent re-review of these security remediations pending task `t_1c6f0c4a`.
+- [ ] Genuine SQLite I/O ambiguity and broader filesystem race review remain open; existing file-backed driver-wrapper tests simulate transaction outcomes only.
+- [ ] Do not publish, commit, or deploy until independent review and remaining security gates are addressed.
 - [ ] Verify remaining filesystem race cases across supported OS/filesystem combinations; hard-link and hostile-local-writer risks remain.
 - [ ] Improve distributed login rate limiting; currently in-memory, per process.
 - [x] Add cancellation and lease-loss tests; cancellation closes `io.Closer` upload sources, heartbeat failure aborts upload.

@@ -26,6 +26,9 @@ import (
 const sessionCookie = "godrop_session"
 const csrfCookie = "godrop_csrf"
 const sessionTTL = 12 * time.Hour
+const maxLoginAttemptIPs = 4096
+const maxFailedLoginAuditRows = 10000
+const failedLoginAuditRetention = 30 * 24 * time.Hour
 
 // Store owns authentication persistence and keeps reusable session secrets only as hashes.
 type Store struct {
@@ -33,6 +36,7 @@ type Store struct {
 	secureCookies bool
 	mu            sync.Mutex
 	attempts      map[string][]time.Time
+	overflowUntil time.Time
 	now           func() time.Time
 }
 
@@ -146,6 +150,10 @@ func Open(ctx context.Context, path string, secureCookies bool) (*Store, error) 
 			return nil, fmt.Errorf("schema migration 3: %w", txErr)
 		}
 	}
+	if _, err = db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS audit_events_event_created_idx ON audit_events(event,created_at DESC,id DESC)"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("create audit index: %w", err)
+	}
 	return &Store{db: db, secureCookies: secureCookies, attempts: make(map[string][]time.Time), now: time.Now}, nil
 }
 
@@ -213,7 +221,7 @@ func (s *Store) Login(ctx context.Context, username, password string, r *http.Re
 	err := s.db.QueryRowContext(ctx, "SELECT id,username,role,password_hash FROM users WHERE username=?", strings.TrimSpace(username)).Scan(&u.ID, &u.Username, &u.Role, &ph)
 	if err != nil || !verifyPassword(password, ph) {
 		s.recordAttempt(ip)
-		_, _ = s.db.ExecContext(ctx, "INSERT INTO audit_events(event,created_at) VALUES(?,?)", "login_failure", s.now().Unix())
+		s.recordLoginFailure(ctx)
 		return errors.New("invalid username or password")
 	}
 	s.clearAttempts(ip)
@@ -345,31 +353,85 @@ func (s *Store) limited(ip string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	if now.Before(s.overflowUntil) {
+		return true
+	}
+	for key, times := range s.attempts {
+		active := times[:0]
+		for _, t := range times {
+			if now.Sub(t) < time.Minute {
+				active = append(active, t)
+			}
+		}
+		if len(active) == 0 {
+			delete(s.attempts, key)
+		} else {
+			s.attempts[key] = active
+		}
+	}
 	xs := s.attempts[ip][:0]
 	for _, t := range s.attempts[ip] {
 		if now.Sub(t) < time.Minute {
 			xs = append(xs, t)
 		}
 	}
-	s.attempts[ip] = xs
+	if len(xs) == 0 {
+		delete(s.attempts, ip)
+	} else {
+		s.attempts[ip] = xs
+	}
 	return len(xs) >= 5
 }
 func (s *Store) recordAttempt(ip string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.attempts[ip]; !exists && len(s.attempts) >= 4096 {
-		var oldestIP string
-		var oldest time.Time
+	if _, exists := s.attempts[ip]; !exists && len(s.attempts) >= maxLoginAttemptIPs {
+		now := s.now()
 		for key, times := range s.attempts {
-			if len(times) > 0 && (oldest.IsZero() || times[len(times)-1].Before(oldest)) {
-				oldestIP, oldest = key, times[len(times)-1]
+			active := times[:0]
+			for _, t := range times {
+				if now.Sub(t) < time.Minute {
+					active = append(active, t)
+				}
+			}
+			if len(active) == 0 {
+				delete(s.attempts, key)
+			} else {
+				s.attempts[key] = active
 			}
 		}
-		delete(s.attempts, oldestIP)
+	}
+	if _, exists := s.attempts[ip]; !exists && len(s.attempts) >= maxLoginAttemptIPs {
+		// Keep the limiter bounded without evicting an active source's throttle.
+		s.overflowUntil = s.now().Add(time.Minute)
+		return
 	}
 	s.attempts[ip] = append(s.attempts[ip], s.now())
 }
 func (s *Store) clearAttempts(ip string) { s.mu.Lock(); delete(s.attempts, ip); s.mu.Unlock() }
+
+func (s *Store) recordLoginFailure(ctx context.Context) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	now := s.now()
+	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_events(event,created_at) VALUES(?,?)`, "login_failure", now.Unix()); err != nil {
+		return
+	}
+	// Retain recent individual events, then trim excess failures in bounded batches.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM audit_events WHERE event=? AND created_at < ?`, "login_failure", now.Add(-failedLoginAuditRetention).Unix()); err != nil {
+		return
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM audit_events WHERE id IN (
+		SELECT id FROM audit_events WHERE event=? ORDER BY created_at DESC, id DESC LIMIT -1 OFFSET ?
+	)`, "login_failure", maxFailedLoginAuditRows); err != nil {
+		return
+	}
+	_ = tx.Commit()
+}
+
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

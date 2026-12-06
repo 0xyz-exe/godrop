@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -109,6 +110,71 @@ func hexDigest(v string) string {
 	}
 	return string(out)
 }
+func TestFailedLoginAuditBoundedByCountAndAge(t *testing.T) {
+	s := testStore(t)
+	now := time.Unix(2_000_000_000, 0)
+	s.now = func() time.Time { return now }
+	if _, err := s.db.Exec(`WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<=?)
+		INSERT INTO audit_events(event,created_at) SELECT 'login_failure', ? FROM rows`, maxFailedLoginAuditRows, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	s.recordLoginFailure(context.Background())
+	var count int
+	if err := s.db.QueryRow("SELECT count(*) FROM audit_events WHERE event='login_failure'").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count > maxFailedLoginAuditRows {
+		t.Fatalf("failed-login rows=%d, limit=%d", count, maxFailedLoginAuditRows)
+	}
+	if _, err := s.db.Exec("INSERT INTO audit_events(event,created_at) VALUES('login_failure',?)", now.Add(-failedLoginAuditRetention-time.Second).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	s.recordLoginFailure(context.Background())
+	if err := s.db.QueryRow("SELECT count(*) FROM audit_events WHERE event='login_failure' AND created_at<?", now.Add(-failedLoginAuditRetention).Unix()).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expired failed-login rows=%d, err=%v", count, err)
+	}
+}
+
+func TestLoginAttemptOverflowDoesNotEvictActiveSource(t *testing.T) {
+	s := testStore(t)
+	now := time.Unix(2_000_000_000, 0)
+	s.now = func() time.Time { return now }
+	for i := 0; i < maxLoginAttemptIPs; i++ {
+		s.recordAttempt(fmt.Sprintf("192.0.2.%d", i))
+	}
+	ip := "192.0.2.1"
+	for i := 0; i < 5; i++ {
+		s.recordAttempt(ip)
+	}
+	if !s.limited(ip) {
+		t.Fatal("active throttled source was evicted")
+	}
+	s.recordAttempt("198.51.100.1")
+	if !s.limited("198.51.100.1") || len(s.attempts) > maxLoginAttemptIPs {
+		t.Fatal("overflow cardinality did not fail closed within bound")
+	}
+	now = now.Add(time.Minute + time.Second)
+	if s.limited("198.51.100.1") || len(s.attempts) != 0 {
+		t.Fatal("expired attempts did not recover")
+	}
+}
+
+func TestLoginFailureAuditBoundedThroughLogin(t *testing.T) {
+	s := testStore(t)
+	if err := s.Setup(context.Background(), "admin", "correct horse battery staple", request("POST", "/", ""), httptest.NewRecorder()); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		r := request("POST", "/login", "")
+		r.RemoteAddr = "192.0.2.1:1234"
+		_ = s.Login(context.Background(), "admin", "wrong", r, httptest.NewRecorder())
+	}
+	var count int
+	if err := s.db.QueryRow("SELECT count(*) FROM audit_events WHERE event='login_failure'").Scan(&count); err != nil || count != 5 {
+		t.Fatalf("failed-login audit count=%d, err=%v", count, err)
+	}
+}
+
 func TestConcurrentOneTimeSetup(t *testing.T) {
 	s := testStore(t)
 	var wg sync.WaitGroup

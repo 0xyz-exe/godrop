@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,10 +19,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/0xyz-exe/godrop/internal/auth"
+	"modernc.org/sqlite"
 )
 
 func fixture(t *testing.T, limit int64) (*Store, *auth.Store, auth.User) {
@@ -716,6 +720,214 @@ func TestUploadFilesystemAndDatabaseFaults(t *testing.T) {
 				t.Fatalf("ambiguous error unexpectedly returned file result: %+v", out)
 			}
 		})
+	}
+}
+
+var commitDriverSequence atomic.Uint64
+
+type commitFailureDriver struct {
+	inner driver.Driver
+	mode  *atomic.Int32 // 1 fails before commit; 2 commits then loses acknowledgement
+}
+
+type commitFailureConn struct {
+	inner driver.Conn
+	mode  *atomic.Int32
+}
+
+type commitFailureTx struct {
+	inner driver.Tx
+	mode  *atomic.Int32
+}
+
+func (d commitFailureDriver) Open(name string) (driver.Conn, error) {
+	conn, err := d.inner.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return commitFailureConn{inner: conn, mode: d.mode}, nil
+}
+func (c commitFailureConn) Prepare(query string) (driver.Stmt, error) { return c.inner.Prepare(query) }
+func (c commitFailureConn) Close() error                              { return c.inner.Close() }
+func (c commitFailureConn) Begin() (driver.Tx, error) {
+	tx, err := c.inner.Begin()
+	if err != nil {
+		return nil, err
+	}
+	return commitFailureTx{inner: tx, mode: c.mode}, nil
+}
+func (c commitFailureConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	beginner, ok := c.inner.(driver.ConnBeginTx)
+	if !ok {
+		return nil, errors.New("underlying sqlite connection lacks BeginTx")
+	}
+	tx, err := beginner.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return commitFailureTx{inner: tx, mode: c.mode}, nil
+}
+func (tx commitFailureTx) Rollback() error { return tx.inner.Rollback() }
+func (tx commitFailureTx) Commit() error {
+	mode := tx.mode.Load()
+	if mode == 1 && tx.mode.CompareAndSwap(1, 0) {
+		_ = tx.inner.Rollback()
+		return errors.New("injected failure before SQLite commit")
+	}
+	if mode == 3 || mode == 4 {
+		if err := tx.inner.Commit(); err != nil {
+			return err
+		}
+		next := int32(2)
+		if mode == 3 {
+			next = 1
+		}
+		tx.mode.CompareAndSwap(mode, next)
+		return nil
+	}
+	if mode == 2 && tx.mode.CompareAndSwap(2, 0) {
+		if err := tx.inner.Commit(); err != nil {
+			return err
+		}
+		return errors.New("injected connection loss after SQLite commit")
+	}
+	if err := tx.inner.Commit(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func TestUploadActualCommitAcknowledgementFailurePreservesCommittedObject(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	root := filepath.Join(t.TempDir(), "objects")
+	users, err := auth.Open(ctx, dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = users.Setup(ctx, "admin", "correct horse battery staple", httptest.NewRequest("POST", "/", nil), httptest.NewRecorder()); err != nil {
+		t.Fatal(err)
+	}
+	var owner auth.User
+	if err = users.Database().QueryRow("SELECT id,username,role FROM users WHERE username='admin'").Scan(&owner.ID, &owner.Username, &owner.Role); err != nil {
+		t.Fatal(err)
+	}
+	if err = users.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mode := &atomic.Int32{}
+	inner := &sqlite.Driver{}
+	driverName := "godrop-commit-error-" + strconv.FormatUint(commitDriverSequence.Add(1), 10)
+	sql.Register(driverName, commitFailureDriver{inner: inner, mode: mode})
+	db, err := sql.Open(driverName, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(db, root, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode.Store(4) // Reservation and release commits pass; metadata commit loses acknowledgement.
+	if _, err = store.Upload(ctx, owner, "committed.txt", "text/plain", strings.NewReader("committed-data")); err == nil || !strings.Contains(err.Error(), "injected connection loss after SQLite commit") {
+		t.Fatalf("upload error=%v; expected post-commit acknowledgement failure", err)
+	}
+	_ = store.Close()
+	_ = db.Close()
+	reopenedDB, err := auth.Open(ctx, dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedDB.Close()
+	reopenedStore, err := New(reopenedDB.Database(), root, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedStore.Close()
+	files, err := reopenedStore.List(ctx, owner)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("files=%v err=%v", files, err)
+	}
+	_, blob, err := reopenedStore.Download(ctx, owner, files[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blob.Close()
+	content, err := io.ReadAll(blob)
+	if err != nil || string(content) != "committed-data" {
+		t.Fatalf("blob=%q err=%v", content, err)
+	}
+}
+
+func TestUploadPreCommitFailureLeavesNoMetadataAndRecoveryRemovesOrphan(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	root := filepath.Join(t.TempDir(), "objects")
+	users, err := auth.Open(ctx, dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = users.Setup(ctx, "admin", "correct horse battery staple", httptest.NewRequest("POST", "/", nil), httptest.NewRecorder()); err != nil {
+		t.Fatal(err)
+	}
+	var owner auth.User
+	if err = users.Database().QueryRow("SELECT id,username,role FROM users WHERE username='admin'").Scan(&owner.ID, &owner.Username, &owner.Role); err != nil {
+		t.Fatal(err)
+	}
+	if err = users.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	mode := &atomic.Int32{}
+	driverName := "godrop-precommit-error-" + strconv.FormatUint(commitDriverSequence.Add(1), 10)
+	sql.Register(driverName, commitFailureDriver{inner: &sqlite.Driver{}, mode: mode})
+	db, err := sql.Open(driverName, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(db, root, 1024)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	mode.Store(3) // Reservation commit passes; fail metadata commit before SQLite commits.
+	if _, err = store.Upload(ctx, owner, "uncommitted.txt", "text/plain", strings.NewReader("orphan-data")); err == nil || !strings.Contains(err.Error(), "injected failure before SQLite commit") {
+		t.Fatalf("upload error=%v; expected pre-commit failure", err)
+	}
+	_ = store.Close()
+	_ = db.Close()
+
+	reopenedDB, err := auth.Open(ctx, dbPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedDB.Close()
+	if got, err := reopenedDB.Database().QueryContext(ctx, "SELECT id FROM files WHERE owner_id=?", owner.ID); err != nil {
+		t.Fatal(err)
+	} else {
+		defer got.Close()
+		if got.Next() {
+			t.Fatal("metadata row persisted despite failed SQLite commit")
+		}
+		if err = got.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopenedStore, err := New(reopenedDB.Database(), root, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedStore.Close()
+	if err = reopenedStore.Recover(ctx, 0); err != nil {
+		t.Fatalf("recover orphan: %v", err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if isBlobName(entry.Name()) {
+			t.Fatalf("orphan blob remains after recovery: %s", entry.Name())
+		}
 	}
 }
 
