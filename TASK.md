@@ -1,0 +1,43 @@
+# GoDrop task ledger
+
+## Completed slices
+- [x] Go module, loopback server, security headers, health/readiness endpoints, graceful shutdown.
+- [x] SQLite migration ledger and schema for users, sessions, audit events, files.
+- [x] One-time transactional administrator setup; Argon2id password hashing.
+- [x] Random session tokens with SHA-256 hashes at rest; strict SameSite cookies; CSRF double-submit verification and Origin check.
+- [x] Login throttling (in-memory, per-process); logout; expiry; password-change session revocation.
+- [x] Administrator-only account creation; transactional audit for admin-created users.
+- [x] Auth tests: one-time/concurrent setup, session hashing/expiry, CSRF, throttling, role boundaries, password changes, logout.
+- [x] Owner-scoped file streaming uploads, bounded request/body size, generated storage IDs, checksums, metadata; listing/download with Range.
+- [x] SQLite migration adds per-user quota and persistent upload reservations; upload size is reserved before writing; reservations reconcile with metadata transaction.
+- [x] Recovery cleans old exact-format staging files, unreferenced blobs, stale reservations; preserves unknown files.
+- [x] Storage tests: streaming checksums, hostile names, size limit, owner isolation, HTTP upload/list/range; orphan cleanup, unknown-file preservation, concurrent quota reservation.
+
+## Remaining
+- [x] Real subprocess termination/reopen/recovery at upload staged, published-before-metadata, and committed-metadata checkpoints; successful prior objects preserved.
+- [x] Exercise upload filesystem/database fault injection: staged-object sync, object publication, metadata insert, and simulated lost commit acknowledgement; verify committed/uncommitted state and cleanup.
+- [x] Review multi-process recovery coordination and reservation expiry: second-process startup recovery preserves an aged-but-heartbeating active upload; cancellation and lease-loss abort tests pass.
+- [ ] Expand fault injection to metadata transaction begin/commit errors and genuine SQLite ambiguous-commit recovery against a file-backed database.
+- [ ] Add quota management endpoint/admin UI; `Store.SetQuota` is an internal API only.
+- [ ] Add folders, file rename/move/delete, shares, safe preview.
+- [x] Use Go `os.Root` for rooted upload publication, recovery cleanup, and downloads; test symlink escape, repeated symlink substitution, and Windows junction rejection locally.
+- [ ] Verify remaining filesystem race cases across supported OS/filesystem combinations; hard-link and hostile-local-writer risks remain.
+- [ ] Improve distributed login rate limiting; currently in-memory, per process.
+- [x] Add cancellation and lease-loss tests; cancellation closes `io.Closer` upload sources, heartbeat failure aborts upload.
+- [ ] Add malformed request tests, Range security tests.
+- [ ] Build UI, complete docs/OpenAPI, Docker, E2E/screenshots, publish/release.
+- [ ] Publish `.github/workflows/test.yml` only after authorization, then verify its exact-head Linux race result.
+
+
+## Environment and evidence
+- Go 1.27.4 is extracted under Hermes scratch; not installed system-wide.
+- Docker engine is not running.
+- GitHub target `0xyz-exe/godrop` returned 404; repository not created.
+- Final local release gate (Windows, Go 1.27.4): `go fmt ./...`, `go mod verify`, `GOFLAGS=-buildvcs=false go build ./...`, `go test -count=1 ./...`, `go vet ./...`, and `git diff --check` passed. The full suite includes symlink escape, 200-iteration symlink substitution, and Windows junction rejection tests. Secret-pattern scan found no matches in publishable source/docs/config; `.env`, DB files, coverage output, and `/godrop` binary are ignored. Linux `go test -race ./...` remains PENDING: Windows requires CGO plus an unavailable C compiler; Ubuntu workflow exists locally but cannot run until authorized publication.
+- Crash-recovery subprocess cases (`stage`, `publish`, `metadata`) passed; multi-process active upload recovery passed with a stale stage file and refreshed reservation.
+- Upload cancellation and forced reservation loss tests passed; closable readers are interrupted, reservation loss aborts upload and cleans artifacts.
+- Filesystem/DB fault-injection tests passed for staged-object sync, object publication, metadata insert, and simulated lost commit acknowledgement. File-backed reopen test confirmed committed metadata/blob survive the simulated post-commit error. Genuine SQLite ambiguous commit remains unverified.
+- Concurrent quota reservation test: one of two simultaneous 10-byte uploads succeeds under a 10-byte quota; usage=10, reservations=0.
+- Local race tests remain unrun: Windows Go requires CGO and no C compiler is available. `.github/workflows/test.yml` exists locally; no remote is configured, so GitHub CI is pending explicit publication authorization.
+- Earlier live isolated service test passed: readiness, first-run setup, CSRF-protected upload, owner-scoped listing, Range download (206), unknown ID (404).
+- No browser UI E2E, container, published workflow, remote CI, release, or deployment evidence.

@@ -1,0 +1,7 @@
+/godrop
+*.db
+*.db-shm
+*.db-wal
+.env
+coverage.out
+playwright-report/
