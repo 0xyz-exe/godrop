@@ -1,5 +1,7 @@
 # GoDrop security status
 
+This repository is distributed under the MIT License; see [LICENSE](LICENSE).
+
 GoDrop is unfinished; this document records current controls and limits, not a security certification.
 
 ## Current slice

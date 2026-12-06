@@ -16,7 +16,7 @@ GoDrop is an in-progress self-hosted file server. The current slice provides SQL
 - Test: `go test ./...`
 - First-run setup: `POST /api/v1/setup` with JSON `{"username":"admin","password":"use-a-long-unique-password"}`.
 
-See [PRD.md](PRD.md) and [TASK.md](TASK.md).
+See [PRD.md](PRD.md), [TASK.md](TASK.md), and [LICENSE](LICENSE) (MIT).
 
 ## Security status
 This is not production-ready. Password change and account creation API paths exist, but their full behavior needs stronger end-to-end and failure-path coverage. Use HTTPS before enabling `GODROP_SECURE_COOKIE=true`; this slice does not configure TLS.

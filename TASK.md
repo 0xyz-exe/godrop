@@ -25,15 +25,16 @@
 - [ ] Improve distributed login rate limiting; currently in-memory, per process.
 - [x] Add cancellation and lease-loss tests; cancellation closes `io.Closer` upload sources, heartbeat failure aborts upload.
 - [ ] Add malformed request tests, Range security tests.
-- [ ] Build UI, complete docs/OpenAPI, Docker, E2E/screenshots, publish/release.
-- [ ] Publish `.github/workflows/test.yml` only after authorization, then verify its exact-head Linux race result.
+- [ ] Build UI, complete docs/OpenAPI, Docker, E2E/screenshots, stable release.
+- [x] Publish reviewed MVP source/docs and Linux race workflow; public repository verified at https://github.com/0xyz-exe/godrop.
+- [x] Select MIT license with author approval; local `LICENSE` file added. Publishing the license change remains pending explicit authorization.
 
 
 ## Environment and evidence
 - Go 1.27.4 is extracted under Hermes scratch; not installed system-wide.
 - Docker engine is not running.
-- Public repository: https://github.com/0xyz-exe/godrop (published on `main`; verify exact current commit/CI below).
-- Final local release gate (Windows, Go 1.27.4): `go fmt ./...`, `go mod verify`, `GOFLAGS=-buildvcs=false go build ./...`, `go test -count=1 ./...`, `go vet ./...`, and `git diff --check` passed. The full suite includes symlink escape, 200-iteration symlink substitution, and Windows junction rejection tests. Secret-pattern scan found no matches in publishable source/docs/config; `.env`, DB files, coverage output, and `/godrop` binary are ignored. Linux `go test -race ./...` passed in GitHub Actions run [47638973261](https://github.com/0xyz-exe/godrop/actions/runs/47638973261) for commit `8e5a207c8ee7844fcb8c8fd59c0a839ed0f2d71e`; local Windows race testing remains unavailable because CGO requires a C compiler not installed on this host.
+- Public repository: https://github.com/0xyz-exe/godrop; MIT license added with author selection (no license was implied before that choice).
+- Final local verification (Windows, Go 1.27.4): `go fmt ./...`, `go mod verify`, `GOFLAGS=-buildvcs=false go build ./...`, `go test -count=1 ./...`, `go vet ./...`, and `git diff --check` passed on published source commit `64b734ead40cc31c7156fd3407533a36bb065c38`. The full suite includes symlink escape, 200-iteration symlink substitution, and Windows junction rejection tests. Secret-pattern scan found no matches in publishable source/docs/config; `.env`, DB files, coverage output, and `/godrop` binary are ignored. Linux `go test -race ./...` passed in GitHub Actions run [47639185367](https://github.com/0xyz-exe/godrop/actions/runs/47639185367) for that exact commit; local Windows race testing remains unavailable because CGO requires a C compiler not installed on this host.
 - Crash-recovery subprocess cases (`stage`, `publish`, `metadata`) passed; multi-process active upload recovery passed with a stale stage file and refreshed reservation.
 - Upload cancellation and forced reservation loss tests passed; closable readers are interrupted, reservation loss aborts upload and cleans artifacts.
 - Filesystem/DB fault-injection tests passed for staged-object sync, object publication, metadata insert, and simulated lost commit acknowledgement. File-backed reopen test confirmed committed metadata/blob survive the simulated post-commit error. Genuine SQLite ambiguous commit remains unverified.
